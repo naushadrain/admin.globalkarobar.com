@@ -1,0 +1,68 @@
+name: CI/CD for Web Deployment (VPS)
+
+on:
+  push:
+    branches:
+      - main
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Setup Node (LTS only)
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      # 3. Install dependencies
+      - name: Install dependencies
+        run: npm ci
+
+      # 4. Build
+      - name: Build Web Application
+        env:
+          NODE_OPTIONS: "--max_old_space_size=4096"
+          GENERATE_SOURCEMAP: false
+          NODE_ENV: production
+        run: npm run build
+
+      # 5. Archive dist
+      - name: Create Web Production Bundle
+        run: tar -czf dist-web.tar.gz dist
+
+      # 6. Setup SSH
+      - name: Setup SSH Key
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
+
+      # 7. Deploy
+      - name: Deploy Web to VPS
+        if: github.ref == 'refs/heads/main'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          scp dist-web.tar.gz $VPS_USER@$VPS_HOST:/tmp/
+
+          ssh $VPS_USER@$VPS_HOST << 'EOF'
+            set -e
+            mkdir -p /home/ubuntu/karobar-admin
+            rm -rf /home/ubuntu/karobar-admin/*
+            tar -xzf /tmp/dist-web.tar.gz -C /home/ubuntu/karobar-admin
+            rm /tmp/dist-web.tar.gz
+          EOF
+
+      # 8. Cleanup
+      - name: Cleanup SSH Key
+        if: always()
+        run: rm -f ~/.ssh/id_rsa
