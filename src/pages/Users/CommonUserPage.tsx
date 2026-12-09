@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef, RowSelectionState } from "@tanstack/react-table";
 import { useCallback, useMemo, useState } from "react";
 import toast from "react-hot-toast";
@@ -7,16 +7,15 @@ import { useNavigate } from "react-router-dom";
 import { AreYouSure } from "../../components/AreYouSure";
 import InactiveUserBadge from "../../components/InactiveUserBadge";
 import { TableAction } from "../../components/TableAction";
+import { USER_ROLE } from "../../constant/constant";
 import { ENDPOINT } from "../../constant/endpoint";
 import type { IUser, IUserResp } from "../../interface/user.interface";
 import { MasterTable2 } from "../../masterTable/MasterTable2";
 import { PageHeader } from "../../masterTable/PageHeader";
 import { SearchFilter } from "../../masterTable/SearchFilter";
-import {
-  useDeleteHandler,
-  useMutationHandler,
-} from "../../services/mutation";
+import { useDeleteHandler } from "../../services/mutation";
 import useFetchData from "../../services/query";
+import apiClient from "../../services/request";
 import { exportToExcel } from "../../utils/exportToExcel";
 
 interface ICommonUserPageProps {
@@ -48,17 +47,29 @@ export default function CommonPageIndex({
 
   const isActive = statusTab === "active";
 
+  // Retailers have no commission rate: hide the column and skip the rate dialog
+  const showCommission = role !== USER_ROLE.RETAILER;
+
   // Fetch users
   const { data: users, isLoading: isUserLoading } = useFetchData<IUserResp>(
     ENDPOINT.users,
     `${ENDPOINT.users}?role=${encodeURIComponent(role)}&isActive=${isActive}&page=${pageIndex}&limit=${pageSize}&search=${encodeURIComponent(globalFilter)}`
   );
 
-  // Single PATCH mutation for activation and deactivation
-  const statusMutation = useMutationHandler(
-    `${ENDPOINT.users}/${selectedUserId}`,
-    "PATCH"
-  );
+  // Single PATCH mutation for activation and deactivation.
+  // The user ID is passed with each call so it is never stale.
+  const statusMutation = useMutation({
+    mutationFn: async ({
+      id,
+      body,
+    }: {
+      id: string;
+      body: { isActive: boolean; commissionRate?: number };
+    }) => {
+      const response = await apiClient.patch(`${ENDPOINT.users}/${id}`, body);
+      return response.data;
+    },
+  });
 
   // Bulk delete mutation
   const deleteMutation = useDeleteHandler(
@@ -82,9 +93,9 @@ export default function CommonPageIndex({
         return;
       }
 
-      setSelectedUserId(user._id);
-
+      // Activation always asks the admin first (rate or approve/reject)
       if (nextStatus) {
+        setSelectedUserId(user._id);
         setCommissionRate(String(user.commissionRate ?? 0));
         setOpenActivateDialog(true);
         return;
@@ -92,7 +103,7 @@ export default function CommonPageIndex({
 
       // PATCH: deactivate user
       statusMutation.mutate(
-        { isActive: false },
+        { id: user._id, body: { isActive: false } },
         {
           onSuccess: () => {
             toast.success("User deactivated successfully");
@@ -113,10 +124,11 @@ export default function CommonPageIndex({
     const rate = Number(commissionRate);
 
     if (
-      commissionRate.trim() === "" ||
-      !Number.isFinite(rate) ||
-      rate < 0 ||
-      rate > 100
+      showCommission &&
+      (commissionRate.trim() === "" ||
+        !Number.isFinite(rate) ||
+        rate < 0 ||
+        rate > 100)
     ) {
       toast.error("Commission rate must be between 0 and 100");
       return;
@@ -129,12 +141,18 @@ export default function CommonPageIndex({
 
     statusMutation.mutate(
       {
-        isActive: true,
-        commissionRate: rate,
+        id: selectedUserId,
+        body: showCommission
+          ? { isActive: true, commissionRate: rate }
+          : { isActive: true },
       },
       {
         onSuccess: () => {
-          toast.success("User activated successfully");
+          toast.success(
+            showCommission
+              ? "User activated successfully"
+              : `${title} approved successfully`
+          );
           setOpenActivateDialog(false);
           setSelectedUserId("");
           setCommissionRate("0");
@@ -148,6 +166,8 @@ export default function CommonPageIndex({
     );
   }, [
     commissionRate,
+    showCommission,
+    title,
     selectedUserId,
     statusMutation,
     invalidateUsers,
@@ -199,23 +219,19 @@ export default function CommonPageIndex({
         cell: ({ row }) =>
           row.original.commonInfo?.personalInfo?.fullName || "N/A",
       },
-     {
-            accessorKey: "commissionRate",
-            header: "COMMISSION RATE",
-            cell: ({ row }) => {
-                const user = row.original;
-
-                if (user.role === "RETAILER") {
-                return <span className="text-gray-400">N/A</span>;
-                }
-
-                return (
+      ...(showCommission
+        ? [
+            {
+              accessorKey: "commissionRate",
+              header: "COMMISSION RATE",
+              cell: ({ row }) => (
                 <span className="font-medium text-gray-700">
-                    {user.commissionRate ?? 0}%
+                  {row.original.commissionRate ?? 0}%
                 </span>
-                );
-            },
-            },
+              ),
+            } satisfies ColumnDef<IUser>,
+          ]
+        : []),
       {
         accessorKey: "isActive",
         header: "STATUS",
@@ -251,7 +267,7 @@ export default function CommonPageIndex({
         ),
       },
     ],
-    [navigate, handleStatusChange, getStatusClass, isStatusUpdating]
+    [navigate, handleStatusChange, getStatusClass, isStatusUpdating, showCommission]
   );
 
   // Selection information
@@ -303,12 +319,14 @@ export default function CommonPageIndex({
       Email: user.email || "N/A",
       Phone: user.phone || "N/A",
       Role: user.role || "N/A",
-      "Commission Rate": `${user.commissionRate ?? 0}%`,
+      ...(showCommission && {
+        "Commission Rate": `${user.commissionRate ?? 0}%`,
+      }),
       Status: user.isActive ? "Active" : "Inactive",
     }));
 
     exportToExcel(formatted, "users", "xlsx");
-  }, [users, selectedIds]);
+  }, [users, selectedIds, showCommission]);
 
   // Change active/inactive tabs
   const handleStatusTabChange = (tab: "active" | "inactive") => {
@@ -445,12 +463,13 @@ export default function CommonPageIndex({
                 id="activate-user-title"
                 className="text-xl font-semibold text-gray-900"
               >
-                Activate User
+                {showCommission ? "Activate User" : `Approve ${title}?`}
               </h2>
 
               <p className="mt-2 text-sm leading-6 text-gray-500">
-                Set the commission rate before activating this user. The
-                status and commission rate will be updated together.
+                {showCommission
+                  ? "Set the commission rate before activating this user. The status and commission rate will be updated together."
+                  : `Do you want to approve this ${title.toLowerCase()}? Approving makes the account active. Rejecting keeps it inactive.`}
               </p>
             </div>
 
@@ -460,6 +479,7 @@ export default function CommonPageIndex({
                 handleActivateUser();
               }}
             >
+              {showCommission && (
               <div className="mb-6">
                 <label
                   htmlFor="commissionRate"
@@ -495,23 +515,33 @@ export default function CommonPageIndex({
                   Enter a percentage between 0 and 100.
                 </p>
               </div>
+              )}
 
               <div className="flex justify-end gap-3">
                 <button
                   type="button"
                   onClick={handleCancelActivation}
                   disabled={isStatusUpdating}
-                  className="rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={`rounded-lg border px-4 py-2.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    showCommission
+                      ? "border-gray-300 text-gray-700 hover:bg-gray-50"
+                      : "border-red-300 text-red-700 hover:bg-red-50"
+                  }`}
                 >
-                  Cancel
+                  {showCommission ? "Cancel" : "Reject"}
                 </button>
 
                 <button
                   type="submit"
                   disabled={isStatusUpdating}
+                  autoFocus={!showCommission}
                   className="rounded-lg bg-[#f85606] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {isStatusUpdating ? "Updating..." : "Confirm Activation"}
+                  {isStatusUpdating
+                    ? "Updating..."
+                    : showCommission
+                      ? "Confirm Activation"
+                      : "Approve"}
                 </button>
               </div>
             </form>
